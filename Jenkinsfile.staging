@@ -1,0 +1,61 @@
+
+pipeline {
+    agent none
+
+    parameters {
+        string(
+            name: 'IMAGE_TAG',
+            defaultValue: '',
+            description: 'Image tag built by the dev pipeline'
+        )
+    }
+
+    environment {
+        IMAGE_REPO = 'karankv26/flask-demo'
+    }
+
+    stages {
+        stage('Approval') {
+            steps {
+                timeout(time: 1, unit: 'HOURS') {
+                    input(
+                        message: "Promote ${params.IMAGE_TAG} to STAGING?",
+                        ok: 'Deploy to staging',
+                        submitter: 'admin'
+                    )
+                }
+            }
+        }
+
+        stage('Deploy to STAGING') {
+            agent any
+
+            steps {
+                checkout scm
+
+                withCredentials([
+                    file(
+                        credentialsId: 'kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh './scripts/deploy.sh staging ${IMAGE_TAG}'
+                    sh './scripts/smoke.sh staging'
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            build job: 'flask-demo-prod',
+                wait: false,
+                parameters: [
+                    string(
+                        name: 'IMAGE_TAG',
+                        value: params.IMAGE_TAG
+                    )
+                ]
+        }
+    }
+}

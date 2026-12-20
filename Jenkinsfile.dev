@@ -1,0 +1,128 @@
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        IMAGE_REPO = 'karankv26/flask-demo'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+
+                script {
+                    def sha = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${sha}"
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                sh '''
+                    docker run --rm \
+                        -u $(id -u):$(id -g) \
+                        -e HOME=/tmp \
+                        -v $PWD:/app \
+                        -w /app \
+                        python:3.12-slim \
+                        sh -c 'pip install --user -q -r requirements-dev.txt &&
+                        python -m pytest --cov=app --cov-report=xml --junitxml=report.xml'
+                '''
+            }
+
+            post {
+                always {
+                    junit 'report.xml'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis + Quality Gate') {
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'sonar-token',
+                        variable: 'SONAR_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        docker run --rm \
+                            --network host \
+                            -u $(id -u):$(id -g) \
+                            -e SONAR_HOST_URL=http://localhost:9000 \
+                            -e SONAR_TOKEN \
+                            -v $PWD:/usr/src \
+                            sonarsource/sonar-scanner-cli \
+                            -Dsonar.qualitygate.wait=true
+                    '''
+                }
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                sh 'docker build -t $IMAGE_REPO:$IMAGE_TAG .'
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_PASS'
+                    )
+                ]) {
+                    sh '''
+                        echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin
+
+                        docker push $IMAGE_REPO:$IMAGE_TAG
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to DEV') {
+            steps {
+                withCredentials([
+                    file(
+                        credentialsId: 'kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh './scripts/deploy.sh dev $IMAGE_TAG'
+                    sh './scripts/smoke.sh dev'
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            build job: 'flask-demo-staging',
+                wait: false,
+                parameters: [
+                    string(name: 'IMAGE_TAG', value: env.IMAGE_TAG)
+                ]
+        }
+
+        always {
+            sh 'docker image prune -f || true'
+        }
+    }
+}

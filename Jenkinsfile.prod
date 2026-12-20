@@ -1,0 +1,61 @@
+
+pipeline {
+    agent none
+
+    parameters {
+        string(
+            name: 'IMAGE_TAG',
+            defaultValue: '',
+            description: 'Image tag verified in staging'
+        )
+    }
+
+    environment {
+        IMAGE_REPO = 'karankv26/flask-demo'
+    }
+
+    stages {
+        stage('Production Approval') {
+            steps {
+                timeout(time: 1, unit: 'HOURS') {
+                    input(
+                        message: "Release ${params.IMAGE_TAG} to PRODUCTION?",
+                        ok: 'Release',
+                        submitter: 'admin'
+                    )
+                }
+            }
+        }
+
+        stage('Deploy to PROD') {
+            agent any
+
+            steps {
+                checkout scm
+
+                withCredentials([
+                    file(
+                        credentialsId: 'kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh './scripts/deploy.sh prod ${IMAGE_TAG}'
+                    sh './scripts/smoke.sh prod'
+                }
+            }
+
+            post {
+                failure {
+                    withCredentials([
+                        file(
+                            credentialsId: 'kubeconfig',
+                            variable: 'KUBECONFIG'
+                        )
+                    ]) {
+                        sh 'kubectl -n prod rollout undo deployment/flask-demo || true'
+                    }
+                }
+            }
+        }
+    }
+}
